@@ -15,12 +15,24 @@ Usage:
   ${0##*/} list
   ${0##*/} restore [latest|1-$LAST_GENERATION]
   ${0##*/} set-current SAVE_PATH
+  ${0##*/} snapshot --dry-run
+  ${0##*/} snapshot [--previous SNAPSHOT] [NEW_DIRECTORY]
+  ${0##*/} verify-snapshot SNAPSHOT
+  ${0##*/} restore-snapshot SNAPSHOT NEW_DIRECTORY
+
+On macOS, snapshot freezes the installed game, mods and latest completed save
+backup. The default location is a dated folder under the backup directory's
+Frozen Builds. Later checkpoints reuse unchanged files on APFS. Restore-snapshot
+creates a separate playable copy with its own profile.
+Use --help after a snapshot command for options.
 
 Environment:
   ZOMBOID_SAVES_DIR   Zomboid Saves directory
                       (default: $HOME/Zomboid/Saves)
   ZOMBOID_BACKUP_DIR  Backup destination directory
                       (default: $HOME/Zomboid/Backups)
+  ZOMBOID_STEAMAPPS_DIR  Steam library's steamapps directory for snapshots
+                      (default: $HOME/Library/Application Support/Steam/steamapps)
 EOF
 }
 
@@ -242,6 +254,9 @@ main() {
             ;;
         restore) restore "$@" ;;
         set-current) set_current "$@" ;;
+        snapshot|verify-snapshot|restore-snapshot)
+            exec /usr/bin/python3 -IB "$(dirname "${BASH_SOURCE[0]}")/zombie_saver_snapshot.py" "$command" "$@"
+            ;;
         help|-h|--help) usage ;;
         *)
             printf 'Unknown command: %s\n' "$command" >&2
