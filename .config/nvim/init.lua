@@ -86,6 +86,13 @@ vim.cmd([[
   autocmd FileType yaml setlocal shiftwidth=2 softtabstop=2 tabstop=2
 ]])
 
+-- Check for external edits when regaining focus, switching buffers, or pausing
+-- in Normal or Insert mode. 'autoread' reloads buffers with no unsaved changes.
+vim.api.nvim_create_autocmd({ "FocusGained", "BufEnter", "CursorHold", "CursorHoldI" }, {
+  group = vim.api.nvim_create_augroup("CheckExternalChanges", { clear = true }),
+  command = "checktime",
+})
+
 -- Clipboard options
 
 -- Use the unnamed register for all yank, delete, change and put operations which would normally go to the clipboard.
