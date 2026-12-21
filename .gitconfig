@@ -18,3 +18,5 @@
 	directory = lib/picata
 [core]
 	excludesfile = ~/.gitignore_global
+[alias]
+	who = log --graph --format='%C(auto)%h%d%Creset %s%n  Author:    %an <%ae> (%ar)%n  Committer: %cn <%ce> (%cr)%n'
