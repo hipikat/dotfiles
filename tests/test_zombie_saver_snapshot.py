@@ -21,6 +21,15 @@ def put(path, value):
     return path
 
 
+def snapshot_module():
+    spec = importlib.util.spec_from_file_location(
+        "snapshot_tool", COMMAND.with_name("zombie_saver_snapshot.py")
+    )
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
+
+
 class Snapshots(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -170,6 +179,90 @@ class Snapshots(unittest.TestCase):
         (self.archive / "payload/game" / LAUNCHER).chmod(0o644)
         self.cli("verify-snapshot", self.archive, ok=False)
 
+    def test_finder_changes_in_a_legacy_checkpoint_allow_verify_restore_and_reuse(self):
+        self.cli("snapshot")
+        (archive,) = (self.backups / "Frozen Builds").iterdir()
+        index = archive / "files.jsonl"
+        # Older v1 inventories also hashed Finder's folder view settings.
+        rows = [json.loads(line) for line in index.read_bytes().splitlines()]
+        for name in ("game/.DS_Store", "profile/Saves/Sandbox/World/.DS_Store"):
+            rows.append([name, "file", 0o644, 4, hashlib.sha256(b"view").hexdigest()])
+        rows.sort(key=lambda row: row[0].split("/"))
+        index.write_text(
+            "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
+        )
+        lock = archive / "snapshot.lock.json"
+        metadata = json.loads(lock.read_text())
+        metadata["files_sha256"] = hashlib.sha256(index.read_bytes()).hexdigest()
+        lock.write_text(json.dumps(metadata))
+        (archive / "snapshot.lock.sha256").write_text(
+            hashlib.sha256(lock.read_bytes()).hexdigest() + "\n"
+        )
+
+        payload = archive / "payload"
+        put(payload / ".DS_Store", "new top-level Finder settings")
+        put(payload / "game/.DS_Store", "changed view")
+        # The other recorded Finder file is absent from the payload.
+        put(payload / "workshop/101/mods/Bundled/common/.DS_Store", "new nested view")
+        self.cli("verify-snapshot", archive)
+        self.cli("restore-snapshot", archive, self.restore)
+        self.assertEqual(
+            (self.restore / "profile/mods/Bundled/common/media/asset").read_text(),
+            "shared",
+        )
+        self.assertIn("Already verified", self.cli("snapshot"))
+        self.assertEqual(
+            hashlib.sha256(index.read_bytes()).hexdigest(), metadata["files_sha256"]
+        )
+
+        asset = payload / "workshop/101/mods/Bundled/common/media/asset"
+        asset.write_text("actual damage")
+        self.assertIn(
+            "workshop/101/mods/Bundled/common/media/asset",
+            self.cli("verify-snapshot", archive, ok=False),
+        )
+
+    def test_finder_edits_during_and_after_capture_do_not_change_the_checkpoint(self):
+        helper = snapshot_module()
+        with patch.dict(os.environ, self.env):
+            roots, lock, stamp, _, _ = helper.capture_inputs(self.steam)
+            put(self.game / ".DS_Store", "game view")
+            put(self.save / ".DS_Store", "save view")
+            helper.assert_steady(self.steam, roots, lock, stamp)
+        self.cli("snapshot")
+        (archive,) = (self.backups / "Frozen Builds").iterdir()
+        self.assertNotIn(b".DS_Store", (archive / "files.jsonl").read_bytes())
+        (self.save / ".DS_Store").unlink()
+        self.assertIn("Already verified", self.cli("snapshot"))
+
+    def test_only_regular_finder_files_are_ignored(self):
+        self.cli("snapshot", self.archive)
+        root = self.archive / "payload"
+        special = root / ".DS_Store"
+        special.mkdir()
+        self.assertIn(
+            "Unexpected snapshot entry: .DS_Store",
+            self.cli("verify-snapshot", self.archive, ok=False),
+        )
+        special.rmdir()
+        special.symlink_to("game")
+        self.assertIn(
+            "Unexpected snapshot entry: .DS_Store",
+            self.cli("verify-snapshot", self.archive, ok=False),
+        )
+        special.unlink()
+        extra = put(root / "game/.DS_Store.bak", "other hidden file")
+        self.assertIn(
+            "Unexpected snapshot entry: game/.DS_Store.bak",
+            self.cli("verify-snapshot", self.archive, ok=False),
+        )
+        extra.unlink()
+        (root / "game/runtime/Versions/1/lib").unlink()
+        self.assertIn(
+            "Missing snapshot entry: game/runtime/Versions/1/lib",
+            self.cli("verify-snapshot", self.archive, ok=False),
+        )
+
     def test_mac_resource_fork_is_copied_and_checked(self):
         asset = self.game / "runtime/Versions/1/lib"
         (asset / "..namedfork/rsrc").write_bytes(b"archived fork")
@@ -259,11 +352,7 @@ class Snapshots(unittest.TestCase):
         )
 
     def test_update_during_capture_cleans_up_and_can_be_retried(self):
-        spec = importlib.util.spec_from_file_location(
-            "snapshot_tool", COMMAND.with_name("zombie_saver_snapshot.py")
-        )
-        helper = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(helper)
+        helper = snapshot_module()
         original_copy = helper.copy
 
         def update_during_copy(src, dst, **kwargs):

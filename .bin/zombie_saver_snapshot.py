@@ -33,6 +33,7 @@ LOCK = "snapshot.lock.json"
 LOCK_SUM = "snapshot.lock.sha256"
 INDEX = "files.jsonl"
 RECOVERY_HELPER = "recover.py"
+FINDER_METADATA = ".DS_Store"
 PLAY = """#!/bin/sh
 set -eu
 base=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
@@ -73,7 +74,14 @@ def entries(node, name="", boundary=None):
     else:
         if boundary is None:
             boundary = node.resolve(strict=True)
-        info = node.lstat()
+        try:
+            info = node.lstat()
+        except FileNotFoundError:
+            if node.name == FINDER_METADATA:
+                return
+            raise
+        if node.name == FINDER_METADATA and stat.S_ISREG(info.st_mode):
+            return
         if name:
             if stat.S_ISLNK(info.st_mode):
                 target = Path(os.readlink(node))
@@ -145,19 +153,11 @@ def source_state(tree):
     total = 0
     for name, _, info in entries(tree):
         if info is not None:
-            digest.update(
-                json_line(
-                    [
-                        name,
-                        info.st_dev,
-                        info.st_ino,
-                        info.st_mode,
-                        info.st_size,
-                        info.st_mtime_ns,
-                        info.st_ctime_ns,
-                    ]
-                )
-            )
+            identity = [name, info.st_dev, info.st_ino, info.st_mode]
+            # Creating a Finder file changes its parent. We already check each child.
+            if not stat.S_ISDIR(info.st_mode):
+                identity.extend((info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            digest.update(json_line(identity))
             if stat.S_ISREG(info.st_mode):
                 total += info.st_size
     return digest.digest(), total
@@ -399,14 +399,32 @@ def check_metadata(folder):
     return lock
 
 
+def tracked_index_rows(rows):
+    """Read older indexes that included regular Finder metadata files."""
+    for row in rows:
+        name, kind, *_ = json.loads(row)
+        if kind == "file" and name.rsplit("/", 1)[-1] == FINDER_METADATA:
+            continue
+        yield row
+
+
 def verify_payload(folder, payload):
     with (folder / INDEX).open("rb") as saved:
-        for expected, actual in itertools.zip_longest(saved, inventory(payload)):
-            if expected != actual:
-                names = [json.loads(line)[0] for line in (expected, actual) if line]
-                raise ValueError(
-                    "Snapshot content differs at " + " / ".join(dict.fromkeys(names))
-                )
+        for expected, actual in itertools.zip_longest(
+            tracked_index_rows(saved), inventory(payload)
+        ):
+            if expected == actual:
+                continue
+            wanted = json.loads(expected)[0] if expected is not None else None
+            found = json.loads(actual)[0] if actual is not None else None
+            if wanted == found:
+                raise ValueError(f"Snapshot content differs at {wanted}")
+            # entries() walks in depth-first order, sorting each directory by name.
+            if found is None or (
+                wanted is not None and wanted.split("/") < found.split("/")
+            ):
+                raise ValueError(f"Missing snapshot entry: {wanted}")
+            raise ValueError(f"Unexpected snapshot entry: {found}")
 
 
 def verify(folder):
@@ -414,12 +432,26 @@ def verify(folder):
     verify_payload(folder, folder / "payload")
 
 
+def same_capture_metadata(saved, current):
+    """Match capture inputs even if Finder touched the save directory."""
+    return all(
+        saved.get(key) == value
+        for key, value in current.items()
+        if key != "backup_directory_modified_utc"
+    )
+
+
 def already_frozen(previous, lock, digest, use_existing):
     saved = check_metadata(previous)
-    if not use_existing or saved["files_sha256"] != digest:
+    if not use_existing or not same_capture_metadata(saved, lock):
         return False
-    if any(saved.get(key) != value for key, value in lock.items()):
-        return False
+    if saved["files_sha256"] != digest:
+        previous_digest = hashlib.sha256()
+        with (previous / INDEX).open("rb") as rows:
+            for row in tracked_index_rows(rows):
+                previous_digest.update(row)
+        if previous_digest.hexdigest() != digest:
+            return False
     verify_payload(previous, previous / "payload")
     return True
 
@@ -488,7 +520,11 @@ def copy_payload(roots, dest, previous):
 
 def assert_steady(steam, roots, lock, stamp):
     again_roots, again_lock, again_stamp, _, _ = capture_inputs(steam)
-    if (roots, lock, stamp) != (again_roots, again_lock, again_stamp):
+    if (
+        roots != again_roots
+        or stamp != again_stamp
+        or not same_capture_metadata(lock, again_lock)
+    ):
         raise ValueError(
             "Source files or Steam versions changed during capture. Retry once they are idle."
         )
