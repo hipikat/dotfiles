@@ -19,6 +19,7 @@ nohup.out
 .vim/pack/kite
 
 .bin/just
+.bin/pi
 .bin/rt.*
 
 # Keep only the repository's VS Code workspace settings.
